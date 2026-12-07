@@ -95,7 +95,7 @@ hand_over() {   # hand_over <sid> <text>
 }
 
 # ───────────────────────────── voice mode ─────────────────────────────
-VOICE="$STATE/voice-mode"                       # <sid>: the flag (voicectl on|off), <sid>.stop: see below
+VOICE="$STATE/voice-mode"                       # <sid>: the flag (voicectl on|off), <sid>.stop and <sid>.answered: see below
 VOICE_MIN_WORDS="${CLAUDE_VOICE_MIN_WORDS:-70}"  # a shorter reply is read as it is (the app's own limit)
 
 voice_on() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]+$ ]] && [ -f "$VOICE/$1" ]; }
@@ -183,6 +183,9 @@ if [ "$mode" = wait ]; then
         rm -f "$claim"
         [ -n "${text//[[:space:]]/}" ] || continue
         rm -f "$wf"
+        # Claude Code marks the Stop of the turn this answer starts as following a hook's block, like the
+        # summary turn; this marker tells the reply hook it is a new turn that still gets its summary.
+        voice_on "$sid" && touch "$VOICE/$sid.answered"
         # The user's words come first: Claude Code shows the start of this text in the terminal.
         {
           printf '🎤 %s\n\n' "$text"
@@ -222,7 +225,7 @@ if [ "$mode" = prompt ]; then
     [ -f "$STATE/progress-enabled" ] && rm -f "$PROG/$sid.mark"
     # Someone typed (or sent from the phone): that input wins, and a voice answer is no longer wanted.
     # The `/voice …` prompts left above, so they never get here. The next Stop arms a new waiter.
-    rm -f "$STATE/waiting/$sid.json" "$STATE/reply-in/$sid.txt"
+    rm -f "$STATE/waiting/$sid.json" "$STATE/reply-in/$sid.txt" "$VOICE/$sid.answered"
   fi
   # "voice on" / "voice off" as the last words of any other slash command ("/review 42 voice
   # on"): switch voice mode, and let the command run without those words. ("voice on" alone and "/voice
@@ -349,6 +352,10 @@ fi
 rm -f "$PROG/$sid.mark"        # the turn is over: the next one starts its progress afresh
 
 voice=""; voice_on "$sid" && voice=1
+# This Stop ends the turn a voice answer started (`talk wait` left the marker): used up here, whatever
+# the reply turns out to be, so it counts for this one Stop only.
+answered=""
+[ -f "$VOICE/$sid.answered" ] && { rm -f "$VOICE/$sid.answered"; answered=1; }
 decide() {   # decide ask|final: this Stop's decision, for `talk wait` (see stop_key)
   [ -n "$voice" ] || return 0
   mkdir -p "$VOICE"
@@ -375,10 +382,11 @@ fi
 # Nobody may read the full reply meanwhile: the app reads the reply of a session that has a waiter, so
 # drop a waiter left from an earlier turn (one woken by a background task never saw a prompt) before
 # the reply is saved, and tell this Stop's own waiter not to arm. Only once per turn: not when this Stop
-# already follows a hook's block (ours, or another hook's, which could then block back and forth).
+# already follows a hook's block (ours, or another hook's, which could then block back and forth),
+# except the Stop after a voice answer: Claude Code flags that one too, but it ends a new turn.
 ask=""
 if [ -n "$voice" ] && [ -z "$had_pending" ] \
-   && [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" != true ] \
+   && { [ -n "$answered" ] || [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" != true ]; } \
    && [ "$(wc -w <<<"$msg" | tr -d ' ')" -ge "$VOICE_MIN_WORDS" ]; then
   ask=1
   rm -f "$STATE/waiting/$sid.json"

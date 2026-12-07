@@ -152,6 +152,7 @@ check "the user's words come first"                    'head -1 "$W/a1.err" | gr
 check "nothing evaluated"                            '[ ! -e "$TMP/pwned" ]'
 check "no control characters"                          '! grep -q "$(printf "\033")" "$W/a1.err"'
 check "answer consumed, waiter disarmed"               '[ ! -f "$STATE/reply-in/$SID.txt" ] && ! armed'
+check "voice mode off: no voice-answer marker"         '[ ! -e "$STATE/voice-mode/$SID.answered" ]'
 
 arm a2; until_ armed
 say '   '
@@ -302,6 +303,16 @@ check "waiter of the summary: listens"                 'armed'
 say 'da, începe'
 until_ '[ -n "$(rc v2)" ]'
 check "  and delivers the spoken answer"               '[ "$(rc v2)" = 2 ] && grep -q "da, începe" "$W/v2.err"'
+check "  leaving the voice-answer marker"              '[ -f "$VM/$SID.answered" ]'
+r=$(payload "" "$LONG" | cont | stop)
+check "long reply after a voice answer: blocked for its summary" '[ "$(field .decision "$r")" = block ] && [ -f "$STATE/pending-summary/$SID" ]'
+check "  the marker is used up"                        '[ ! -e "$VM/$SID.answered" ]'
+r=$(payload "" "$SUM" | cont | stop)
+check "  its summary ends the turn"                    '[ -z "$r" ] && [ "$(cut -d" " -f2 "$VM/$SID.stop")" = final ]'
+r=$(payload "" "$LONG" | cont | stop)
+check "  a later hook's block: no second block"        '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
+touch "$VM/$SID.answered"; payload "typed" | "$TALK" prompt >/dev/null
+check "a typed prompt drops the marker"                '[ ! -e "$VM/$SID.answered" ]'
 voice_arm v3 "$SHORT"
 payload "" "$SHORT" | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
 until_ armed
