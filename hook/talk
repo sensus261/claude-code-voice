@@ -23,8 +23,9 @@
 #
 # Voice mode ("voice on", per session, state in ~/.claude/tts/state/voice-mode/<session>): for someone
 # away from the screen. Every reply stays as it is on screen; after each long reply the session writes
-# its own spoken summary (the /summarize-for-voice rules) and the app plays it; a short reply is read as
-# it is. Questions come in the reply, never in a dialog, so they are heard and can be answered by voice.
+# its own spoken summary (the /summarize-for-voice rules), which becomes the reply the app keeps and
+# plays: the long reply itself never reaches the app. A short reply is read as it is. Questions come in
+# the reply, never in a dialog, so they are heard and can be answered by voice.
 # Playback lives in the app. See README.
 
 STATE="${CLAUDE_VOICE_STATE:-$HOME/.claude/tts/state}"
@@ -95,7 +96,7 @@ hand_over() {   # hand_over <sid> <text>
 }
 
 # ───────────────────────────── voice mode ─────────────────────────────
-VOICE="$STATE/voice-mode"                       # <sid>: the flag (voicectl on|off), <sid>.stop and <sid>.answered: see below
+VOICE="$STATE/voice-mode"                       # <sid>: the flag (voicectl on|off); <sid>.stop, .answered and .asked: see below
 VOICE_MIN_WORDS="${CLAUDE_VOICE_MIN_WORDS:-70}"  # a shorter reply is read as it is (the app's own limit)
 
 voice_on() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]+$ ]] && [ -f "$VOICE/$1" ]; }
@@ -225,7 +226,7 @@ if [ "$mode" = prompt ]; then
     [ -f "$STATE/progress-enabled" ] && rm -f "$PROG/$sid.mark"
     # Someone typed (or sent from the phone): that input wins, and a voice answer is no longer wanted.
     # The `/voice …` prompts left above, so they never get here. The next Stop arms a new waiter.
-    rm -f "$STATE/waiting/$sid.json" "$STATE/reply-in/$sid.txt" "$VOICE/$sid.answered"
+    rm -f "$STATE/waiting/$sid.json" "$STATE/reply-in/$sid.txt" "$VOICE/$sid.answered" "$VOICE/$sid.asked"
   fi
   # "voice on" / "voice off" as the last words of any other slash command ("/review 42 voice
   # on"): switch voice mode, and let the command run without those words. ("voice on" alone and "/voice
@@ -363,15 +364,21 @@ decide() {   # decide ask|final: this Stop's decision, for `talk wait` (see stop
 }
 [ -n "$msg" ] || { decide final; exit 0; }
 
-# This reply answers /summarize-for-voice (its command marked the session, or voice mode asked for it
-# below): hand it to the app as the summary of the previous reply, and leave the saved reply alone.
+# This reply is a spoken summary: its session was marked for one (pending-summary/<sid>).
+#  - Voice mode asked for it (below; <sid>.asked): the long reply was never saved for the app, so the
+#    summary is saved as the session's reply, read like a short one. The app's history holds only the
+#    summary, and nothing it can see is the long reply, however its polling and the waiter line up.
+#  - A typed /summarize-for-voice: hand it to the app as the summary of the saved reply, and leave that
+#    reply alone.
 pending="$STATE/pending-summary/$sid"
 had_pending=""
 if [ -f "$pending" ]; then
   had_pending=1
   age=$(( $(date +%s) - $(stat -f %m "$pending" 2>/dev/null || echo 0) ))
   rm -f "$pending"
-  if [ "$age" -lt 180 ] && [ -f "$REPLIES/$sid.txt" ]; then
+  if [ -f "$VOICE/$sid.asked" ]; then
+    rm -f "$VOICE/$sid.asked"                      # saved as the reply below; had_pending: no new ask
+  elif [ "$age" -lt 180 ] && [ -f "$REPLIES/$sid.txt" ]; then
     hand_over "$sid" "$msg"
     decide final               # the summary ends the turn: talk back may listen once it is read
     exit 0
@@ -379,10 +386,10 @@ if [ -f "$pending" ]; then
 fi
 
 # Voice mode, a long reply that ends the turn: the session is asked for its spoken summary (below).
-# Nobody may read the full reply meanwhile: the app reads the reply of a session that has a waiter, so
-# drop a waiter left from an earlier turn (one woken by a background task never saw a prompt) before
-# the reply is saved, and tell this Stop's own waiter not to arm. Only once per turn: not when this Stop
-# already follows a hook's block (ours, or another hook's, which could then block back and forth),
+# Nobody may read the long reply: it is not saved for the app at all (the summary takes its place, see
+# <sid>.asked above), a waiter left from an earlier turn (one woken by a background task never saw a
+# prompt) is dropped, and this Stop's own waiter is told not to arm. Only once per turn: not when this
+# Stop already follows a hook's block (ours, or another hook's, which could then block back and forth),
 # except the Stop after a voice answer: Claude Code flags that one too, but it ends a new turn.
 ask=""
 if [ -n "$voice" ] && [ -z "$had_pending" ] \
@@ -390,13 +397,17 @@ if [ -n "$voice" ] && [ -z "$had_pending" ] \
    && [ "$(wc -w <<<"$msg" | tr -d ' ')" -ge "$VOICE_MIN_WORDS" ]; then
   ask=1
   rm -f "$STATE/waiting/$sid.json"
+  mkdir -p "$VOICE" && touch "$VOICE/$sid.asked"
   decide ask
 fi
 
-# metadata first, then the reply
+# metadata first, then the reply (the summary's, when voice mode asks for one: not this one). The reply
+# is written before `decide final` below, so a waiter never arms while the app still has an older reply.
 write_meta "$sid" "$cwd" "$transcript"
-printf '%s\n' "$msg" > "$REPLIES/.$sid.md.tmp" && mv "$REPLIES/.$sid.md.tmp" "$REPLIES/$sid.md"   # raw, for summaries
-printf '%s\n' "$msg" | clean > "$REPLIES/.$sid.txt.tmp" && mv "$REPLIES/.$sid.txt.tmp" "$REPLIES/$sid.txt"
+if [ -z "$ask" ]; then
+  printf '%s\n' "$msg" > "$REPLIES/.$sid.md.tmp" && mv "$REPLIES/.$sid.md.tmp" "$REPLIES/$sid.md"   # raw, for summaries
+  printf '%s\n' "$msg" | clean > "$REPLIES/.$sid.txt.tmp" && mv "$REPLIES/.$sid.txt.tmp" "$REPLIES/$sid.txt"
+fi
 
 [ -n "$voice" ] && touch "$VOICE/$sid"   # an active session keeps its flag (week-old ones go below)
 if [ -n "$ask" ]; then

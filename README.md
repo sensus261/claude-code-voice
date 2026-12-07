@@ -48,7 +48,7 @@ Claude Code session ──(Stop hook)────────────▶ sta
                      the waiting hook picks it up, exits 2 ──▶ Claude Code wakes the session with your text
 ```
 
-1. Claude Code **hooks** (`hook/talk`) feed the app. The **Stop** hook runs after every reply in every session: it saves the reply as raw markdown, a cleaned plain-text version, and metadata (project, title, transcript path). A second Stop hook entry, `talk wait`, is the way back in: see [Talk back](#talk-back). The **PostToolUse** hook (only while "Also read progress updates" is on) saves the short text blocks Claude wrote before each tool call. The **UserPromptSubmit** hook turns `/voice …` into a command for the app without calling the model. None of them plays audio or calls a model.
+1. Claude Code **hooks** (`hook/talk`) feed the app. The **Stop** hook runs after every reply in every session: it saves the reply as raw markdown, a cleaned plain-text version, and metadata (project, title, transcript path); in [voice mode](#voice-mode) a long reply's spoken summary is saved in its place. A second Stop hook entry, `talk wait`, is the way back in: see [Talk back](#talk-back). The **PostToolUse** hook (only while "Also read progress updates" is on) saves the short text blocks Claude wrote before each tool call. The **UserPromptSubmit** hook turns `/voice …` into a command for the app without calling the model. None of them plays audio or calls a model.
 2. The **app** watches that folder, parses the markdown into display blocks and spoken sentences, and plays them with `AVSpeechSynthesizer`, one utterance per sentence. Word and sentence callbacks drive the highlight.
    - With a **Piper or Microsoft voice**, a Python worker (one per engine, kept running) turns each sentence into an audio file, several at a time, and the app plays the files. The next four sentences are made ahead, and files are cached for a week, so replays start at once. The highlighted word is estimated from the playback position. If the engine is missing or fails, that sentence is read by the best macOS voice for the language and the reader shows why.
    - The reply's language is detected with Apple's NaturalLanguage framework. If it differs from the main voice's language, the voice chosen for that language is used. The "From project" line before queued replies keeps the main voice.
@@ -127,12 +127,12 @@ For working with a session while you are away from the screen (in the next room,
 While it is on:
 
 1. **Every reply stays as it is** on screen, for when you are back.
-2. **After a reply of 70 words or more, the session writes its spoken summary.** The Stop hook (`talk hook`) saves the reply, then blocks the stop once with the rules of `/summarize-for-voice` (read from `~/.claude/commands/summarize-for-voice.md`, in the app's summary language). The session answers with the summary, exactly like after a typed `/summarize-for-voice`, and the app plays it at once, even with auto-read off.
+2. **After a reply of 70 words or more, the session writes its spoken summary.** The Stop hook (`talk hook`) does not save that reply for the app: it blocks the stop once with the rules of `/summarize-for-voice` (read from `~/.claude/commands/summarize-for-voice.md`, in the app's summary language). The session answers with the summary, and the hook saves the summary as the session's reply: the app's history holds only the summary, never the long reply. It is read like a short reply (next point), so it plays at once, even with auto-read off.
 3. **A shorter reply is read as it is.** With talk back on, or auto-read on for every session, the app reads it anyway; otherwise the hook hands it over like a summary.
 4. **Questions are spoken, not dialogs.** A `PreToolUse` hook on `AskUserQuestion` (`talk ask`) turns the dialog down and has the question asked at the end of the reply instead (numbered options, the recommended one marked), so the summary ends with it. With talk back on, answer by voice ("option two"); otherwise type it. Approvals are still approvals: the session waits for your answer.
-5. **Talk back listens after the summary**, not after the full reply: the waiter of a reply that is getting a summary stands down (see `voice-mode/<session>.stop` below), and a waiter left from an earlier turn is dropped before the reply is saved, so the app never starts reading the full reply first.
+5. **Talk back listens after the summary**, not after the full reply: the waiter of a reply that is getting a summary stands down (see `voice-mode/<session>.stop` below), a waiter left from an earlier turn is dropped, and the app never has the long reply to read, however its polling lines up with the waiter.
 
-Each summary is one short turn in the session, from its prompt cache (see [Summaries and usage](#summaries-and-usage)). Leave "auto-read every session" off while you use voice mode: with it on, the app starts reading the full reply until the summary arrives and takes over.
+Each summary is one short turn in the session, from its prompt cache (see [Summaries and usage](#summaries-and-usage)). A typed `/summarize-for-voice` still works as before in voice mode: it summarizes the saved reply and leaves it in place.
 
 ## Voice commands
 
@@ -249,6 +249,7 @@ Everything lives under `~/.claude/tts/state/`:
 | `voice-mode/<session>` | voice mode is on for the session (`voicectl on`/`off`) |
 | `voice-mode/<session>.stop` | the Stop hook's decision for the last reply, `ask` (a summary turn follows) or `final`, for that Stop's `talk wait` |
 | `voice-mode/<session>.answered` | a voice answer started the current turn; the next Stop uses it up and still asks for the reply's summary; a typed prompt deletes it |
+| `voice-mode/<session>.asked` | voice mode asked for the summary of a long reply it did not save; the summary's Stop saves it as the reply and deletes this; a typed prompt deletes it |
 | `status.json` | what the app is doing, for `voicectl status` |
 
 Setting `CLAUDE_VOICE_STATE` moves this whole folder (the hooks and the app both honor it; the tests use it). The hook deletes files older than seven days. App settings, including hidden sessions, are stored in the `local.claude-voice` defaults domain.

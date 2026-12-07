@@ -254,21 +254,35 @@ r=$(payload "" "$LONG" | stop)
 check "  the rules are /summarize-for-voice's own"     'field .reason "$r" | grep -q "RULE FROM THE COMMAND FILE"'
 rm "$HOME/.claude/commands/summarize-for-voice.md" "$STATE/pending-summary/$SID"
 echo '{"token":"old"}' > "$STATE/waiting/$SID.json"
+printf 'Earlier reply.\n' | tee "$STATE/replies/$SID.txt" > "$STATE/replies/$SID.md"
 r=$(payload "" "$LONG" | stop)
 check "long reply: the stop is blocked"                '[ "$(field .decision "$r")" = block ]'
 check "  to ask for the spoken summary, with the rules" 'field .reason "$r" | grep -q "spoken version" && field .reason "$r" | grep -q "^Rules:"'
 check "  in the app's summary language"                'field .reason "$r" | grep -q "Romanian"'
-check "  the full reply is saved for the app"          'grep -q "merged the pull request" "$STATE/replies/$SID.txt"'
-check "  the session is marked for its summary"        '[ -f "$STATE/pending-summary/$SID" ]'
+check "  the long reply never reaches the app"         '[ "$(cat "$STATE/replies/$SID.txt")" = "Earlier reply." ] && ! grep -q "merged the pull request" "$STATE/replies/$SID.md"'
+check "  the session is marked for its summary"        '[ -f "$STATE/pending-summary/$SID" ] && [ -f "$VM/$SID.asked" ]'
 check "  a waiter left from an earlier turn is dropped" '[ ! -e "$STATE/waiting/$SID.json" ]'
 check "  nothing is played yet"                        '[ ! -e "$STATE/inbox/summary-$SID.txt" ]'
 check "  this Stop's waiter is told to stand down"     '[ "$(cut -d" " -f2 "$VM/$SID.stop")" = ask ]'
-full=$(cat "$STATE/replies/$SID.txt")
 r=$(payload "" "Am unit cererea și testele trec. Încep următoarea?" | cont | stop)
 check "the summary: the turn ends"                     '[ -z "$r" ]'
-check "  it goes to the app as the summary"            'grep -q "Am unit cererea" "$STATE/inbox/summary-$SID.txt" && [ "$(lastcmd)" = "summary $SID" ]'
-check "  the full reply stays the saved reply"         '[ "$(cat "$STATE/replies/$SID.txt")" = "$full" ]'
+check "  it is the saved reply, the only one the app has" 'grep -q "Am unit cererea" "$STATE/replies/$SID.txt" && grep -q "Am unit cererea" "$STATE/replies/$SID.md"'
+check "  played at once, since nothing else reads it"  'grep -q "Am unit cererea" "$STATE/inbox/summary-$SID.txt" && [ "$(lastcmd)" = "summary $SID" ]'
+check "  markers used up"                              '[ ! -e "$STATE/pending-summary/$SID" ] && [ ! -e "$VM/$SID.asked" ]'
 check "  the waiter may listen now"                    '[ "$(cut -d" " -f2 "$VM/$SID.stop")" = final ]'
+
+rm -rf "$STATE/inbox"; touch "$FLAG"
+payload "" "$LONG" | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
+check "talk back on, long reply: not saved either"     'grep -q "Am unit cererea" "$STATE/replies/$SID.txt"'
+payload "" "Gata și a doua." | cont | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
+check "  its summary: saved, the app reads it before listening" 'grep -q "Gata și a doua" "$STATE/replies/$SID.txt" && [ ! -e "$STATE/inbox/summary-$SID.txt" ]'
+payload "" "$LONG" | stop >/dev/null
+payload "typed instead" | "$TALK" prompt >/dev/null
+check "a typed prompt drops an unanswered ask"         '[ ! -e "$VM/$SID.asked" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
+"$ROOT/hook/voicectl" summary-prep --sid "$SID" >/dev/null
+payload "" "Rezumatul cerut de mână." | stop >/dev/null
+check "a typed /summarize-for-voice in voice mode: still the summary of the saved reply" \
+  'grep -q "Gata și a doua" "$STATE/replies/$SID.txt" && grep -q "Rezumatul cerut" "$STATE/inbox/summary-$SID.txt"'
 
 rm -rf "$STATE/inbox"
 r=$(payload "" "$SHORT" | stop)
