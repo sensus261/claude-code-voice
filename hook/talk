@@ -186,6 +186,8 @@ if [ "$mode" = wait ]; then
         rm -f "$wf"
         # Claude Code marks the Stop of the turn this answer starts as following a hook's block, like the
         # summary turn; this marker tells the reply hook it is a new turn that still gets its summary.
+        # The marker can be gone by that Stop, so the reply hook also reads the turn's prompt, which
+        # carries the "[voice reply <token>]" line below (voice_answer_turn).
         voice_on "$sid" && touch "$VOICE/$sid.answered"
         # The user's words come first: Claude Code shows the start of this text in the terminal.
         {
@@ -342,6 +344,31 @@ JQ_LAST='reduce (split("\n")[] | fromjson?) as $e ([];
       else . end)
   else . end) | join("\n\n")'
 
+# The text of the turn's prompt: the newest user entry that is not a tool result. Hook context and
+# skill bodies (meta entries) are not prompts; another Stop hook's block is ("Stop hook feedback"), so
+# a block that follows a voice answer ends that answer's turn.
+JQ_PROMPT='reduce (split("\n")[] | fromjson?) as $e ("";
+  if $e.type != "user" or ($e.isSidechain // false) then .
+  else ($e.message.content) as $c
+    | (if ($c | type) == "string" then $c
+       elif ($c | type) == "array" and all($c[]; .type != "tool_result")
+         then [$c[] | select(.type == "text") | .text] | join("\n")
+       else null end) as $t
+    | if $t == null then .
+      elif ($e.isMeta // false) and ($t | startswith("Stop hook feedback") | not) then .
+      else $t end
+  end)'
+
+# Is this Stop the end of a turn a voice answer started? The waiter's marker says so, but it can be
+# gone by now: Claude Code delivers the answer as a queued message and may run the prompt hook on it,
+# which drops the marker (a typed prompt must). The transcript keeps the waiter's "[voice reply <token>]"
+# line in the turn's prompt, so a missing marker no longer costs the reply its spoken summary.
+voice_answer_turn() {
+  [ -n "$answered" ] && return 0
+  [ -f "$transcript" ] || return 1
+  tail -n 1500 "$transcript" | jq -Rrs "$JQ_PROMPT" 2>/dev/null | grep -Eq '\[voice reply [0-9]+\.[0-9]+\]'
+}
+
 input=$(cat)
 sid=$(jq -r '.session_id // empty' <<<"$input"); [ -n "$sid" ] || exit 0
 cwd=$(jq -r '.cwd // empty' <<<"$input")
@@ -390,11 +417,12 @@ fi
 # <sid>.asked above), a waiter left from an earlier turn (one woken by a background task never saw a
 # prompt) is dropped, and this Stop's own waiter is told not to arm. Only once per turn: not when this
 # Stop already follows a hook's block (ours, or another hook's, which could then block back and forth),
-# except the Stop after a voice answer: Claude Code flags that one too, but it ends a new turn.
+# except the Stop after a voice answer: Claude Code flags that one too, but it ends a new turn (the
+# transcript is read only for a long reply on a flagged Stop).
 ask=""
 if [ -n "$voice" ] && [ -z "$had_pending" ] \
-   && { [ -n "$answered" ] || [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" != true ]; } \
-   && [ "$(wc -w <<<"$msg" | tr -d ' ')" -ge "$VOICE_MIN_WORDS" ]; then
+   && [ "$(wc -w <<<"$msg" | tr -d ' ')" -ge "$VOICE_MIN_WORDS" ] \
+   && { [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" != true ] || voice_answer_turn; }; then
   ask=1
   rm -f "$STATE/waiting/$sid.json"
   mkdir -p "$VOICE" && touch "$VOICE/$sid.asked"

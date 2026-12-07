@@ -327,6 +327,28 @@ r=$(payload "" "$LONG" | cont | stop)
 check "  a later hook's block: no second block"        '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
 touch "$VM/$SID.answered"; payload "typed" | "$TALK" prompt >/dev/null
 check "a typed prompt drops the marker"                '[ ! -e "$VM/$SID.answered" ]'
+
+# The marker can be gone by the Stop (Claude Code may run the prompt hook on the queued voice answer):
+# the transcript still shows the answer as the turn's prompt.
+line_meta() { jq -nc --arg t "$1" '{type:"user", isMeta:true, message:{role:"user", content:$t}}'; }
+cp "$T" "$T.keep"
+{ line_user "typed earlier"; line_text m1 "Long reply." end_turn
+  line_meta $'Stop hook feedback:\nVoice mode is on'; line_text m2 "Spoken summary." end_turn
+  line_user $'<task-notification>\n🎤 da, începe\n[voice reply 4242.1796682268562]'
+  line_tool m3; line_result; line_meta "Base directory for this skill: a skill body"; line_side
+  line_text m3 "Done." end_turn; } > "$T"
+rm -f "$VM/$SID.answered" "$STATE/pending-summary/$SID"
+r=$(payload "" "$LONG" | cont | stop)
+check "voice answer without its marker: blocked for its summary" '[ "$(field .decision "$r")" = block ] && [ -f "$STATE/pending-summary/$SID" ]'
+r=$(payload "" "$SUM" | cont | stop)
+check "  its summary ends the turn"                    '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
+line_meta $'Stop hook feedback:\nanother hook' >> "$T"
+r=$(payload "" "$LONG" | cont | stop)
+check "  another hook's block after it: no second block" '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
+{ line_user "typed"; line_text m4 "x" end_turn; } >> "$T"
+r=$(payload "" "$LONG" | cont | stop)
+check "  a typed prompt after it: not a voice turn"   '[ -z "$r" ]'
+mv "$T.keep" "$T"
 voice_arm v3 "$SHORT"
 payload "" "$SHORT" | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
 until_ armed
