@@ -203,6 +203,114 @@ until_ '[ -n "$(rc a9)" ]'
 check "and delivers"                                   '[ "$(rc a9)" = 2 ]'
 wait
 
+# ───────────────────────── voice mode ─────────────────────────
+# A spoken summary after each long reply (the session writes it, asked by the Stop hook), short replies
+# read as they are, question dialogs turned into questions in the reply, the waiter listening only after
+# the summary.
+echo "voice mode"
+VM="$STATE/voice-mode"
+LONG="I merged the pull request and the tests pass. $(printf 'detail %.0s' $(seq 1 80))Should I start the next one?"
+SHORT="Merged. Next one?"
+stop()  { env -u CLAUDE_CODE_SESSION_ATTENDED "$TALK" hook; }            # no talk back unless a test says so
+cont()  { jq -c '. + {stop_hook_active: true}'; }                        # a Stop that follows a hook's block
+field() { jq -r "$1 // empty" <<<"$2"; }
+echo '{"state":"idle","autoAll":false,"summaryLanguage":"Romanian"}' > "$STATE/status.json"
+rm -rf "$STATE/commands" "$STATE/inbox" "$STATE/pending-summary" "$STATE/waiting"
+
+"$ROOT/hook/voicectl" on >/dev/null
+check "on without a session: nothing switched"         '[ ! -e "$VM/$SID" ]'
+r=$(payload "/voice on" | "$TALK" prompt)
+check "/voice on: answered without the model"          '[ "$(field .decision "$r")" = block ] && grep -q "voice mode on" <<<"$(field .reason "$r")"'
+check "/voice on: flag set"                            '[ -f "$VM/$SID" ]'
+r=$("$ROOT/hook/voicectl" status --sid "$SID")
+check "status says so"                                 'grep -q "voice mode on" <<<"$r"'
+r=$(payload "voice off" | "$TALK" prompt)
+check "plain 'voice off': answered, flag gone"         '[ "$(field .decision "$r")" = block ] && [ ! -e "$VM/$SID" ]'
+r=$(payload "/review 42 voice on" | "$TALK" prompt)
+check "after a command: the command still runs"        '[ -z "$(field .decision "$r")" ]'
+check "after a command: flag set"                      '[ -f "$VM/$SID" ]'
+check "after a command: the words are not arguments"   'field .hookSpecificOutput.additionalContext "$r" | grep -q "not one of the command"'
+r=$(payload "/review VOICE OFF" | "$TALK" prompt)
+check "any letter case, off"                           '[ ! -e "$VM/$SID" ] && field .hookSpecificOutput.additionalContext "$r" | grep -q OFF'
+r=$(payload "/summarize-for-voice on" | "$TALK" prompt)
+check "/summarize-for-voice on stays its own mode"     '[ -z "$r" ] && [ ! -e "$VM/$SID" ]'
+r=$(payload "please turn the voice on" | "$TALK" prompt)
+check "a sentence is not a switch"                     '[ -z "$r" ] && [ ! -e "$VM/$SID" ]'
+r=$(payload "" "$LONG" | stop)
+check "off: a long reply ends the turn as before"      '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ] && [ ! -e "$VM/$SID.stop" ]'
+r=$(payload | "$TALK" ask)
+check "off: question dialogs allowed"                  '[ -z "$r" ]'
+
+payload "/review voice on" | "$TALK" prompt >/dev/null
+r=$(payload | "$TALK" ask)
+check "on: AskUserQuestion turned down"                '[ "$(field .hookSpecificOutput.permissionDecision "$r")" = deny ]'
+check "  saying how to ask instead"                    'field .hookSpecificOutput.permissionDecisionReason "$r" | grep -q "in plain text"'
+
+mkdir -p "$STATE/waiting" "$HOME/.claude/commands"; echo '{"token":"old"}' > "$STATE/waiting/$SID.json"
+printf '%s\n' "---" "description: x" "---" "Summary prompt." "" "Rules:" "- RULE FROM THE COMMAND FILE" \
+  > "$HOME/.claude/commands/summarize-for-voice.md"
+r=$(payload "" "$LONG" | stop)
+check "  the rules are /summarize-for-voice's own"     'field .reason "$r" | grep -q "RULE FROM THE COMMAND FILE"'
+rm "$HOME/.claude/commands/summarize-for-voice.md" "$STATE/pending-summary/$SID"
+echo '{"token":"old"}' > "$STATE/waiting/$SID.json"
+r=$(payload "" "$LONG" | stop)
+check "long reply: the stop is blocked"                '[ "$(field .decision "$r")" = block ]'
+check "  to ask for the spoken summary, with the rules" 'field .reason "$r" | grep -q "spoken version" && field .reason "$r" | grep -q "^Rules:"'
+check "  in the app's summary language"                'field .reason "$r" | grep -q "Romanian"'
+check "  the full reply is saved for the app"          'grep -q "merged the pull request" "$STATE/replies/$SID.txt"'
+check "  the session is marked for its summary"        '[ -f "$STATE/pending-summary/$SID" ]'
+check "  a waiter left from an earlier turn is dropped" '[ ! -e "$STATE/waiting/$SID.json" ]'
+check "  nothing is played yet"                        '[ ! -e "$STATE/inbox/summary-$SID.txt" ]'
+check "  this Stop's waiter is told to stand down"     '[ "$(cut -d" " -f2 "$VM/$SID.stop")" = ask ]'
+full=$(cat "$STATE/replies/$SID.txt")
+r=$(payload "" "Am unit cererea și testele trec. Încep următoarea?" | cont | stop)
+check "the summary: the turn ends"                     '[ -z "$r" ]'
+check "  it goes to the app as the summary"            'grep -q "Am unit cererea" "$STATE/inbox/summary-$SID.txt" && [ "$(lastcmd)" = "summary $SID" ]'
+check "  the full reply stays the saved reply"         '[ "$(cat "$STATE/replies/$SID.txt")" = "$full" ]'
+check "  the waiter may listen now"                    '[ "$(cut -d" " -f2 "$VM/$SID.stop")" = final ]'
+
+rm -rf "$STATE/inbox"
+r=$(payload "" "$SHORT" | stop)
+check "short reply: not blocked"                       '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
+check "  handed to the app as it is"                   'grep -q "Merged. Next one?" "$STATE/inbox/summary-$SID.txt"'
+rm -rf "$STATE/inbox"; touch "$FLAG"
+r=$(payload "" "$SHORT" | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook)
+check "short reply, talk back on: the app reads it before listening" '[ -z "$r" ] && [ ! -e "$STATE/inbox/summary-$SID.txt" ]'
+echo '{"autoAll":true}' > "$STATE/status.json"
+payload "" "$SHORT" | stop >/dev/null
+check "short reply, auto-read on: the app reads it"    '[ ! -e "$STATE/inbox/summary-$SID.txt" ]'
+echo '{"state":"idle","autoAll":false,"summaryLanguage":"Romanian"}' > "$STATE/status.json"
+r=$(payload "" "$LONG" | cont | stop)
+check "long reply after another hook's block: no second block" '[ -z "$r" ] && [ ! -e "$STATE/pending-summary/$SID" ]'
+
+touch "$FLAG"
+voice_arm() {   # voice_arm <name> <reply>: the waiter of the Stop that ends with <reply>
+  ( payload "" "$2" | env CLAUDE_CODE_SESSION_ATTENDED=1 CLAUDE_VOICE_WAIT_POLL=0.1 CLAUDE_VOICE_WAIT_PARENT=$$ \
+      "$TALK" wait >"$W/$1.out" 2>"$W/$1.err"; echo $? >"$W/$1.rc" ) &
+}
+LONG2="Second long reply. $LONG"
+voice_arm v1 "$LONG2"
+payload "" "$LONG2" | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
+until_ '[ -n "$(rc v1)" ]'
+check "waiter of a long reply: stands down, the summary comes first" '[ "$(rc v1)" = 0 ] && ! armed'
+SUM="Am terminat a doua cerere."
+( payload "" "$SUM" | cont | env CLAUDE_CODE_SESSION_ATTENDED=1 CLAUDE_VOICE_WAIT_POLL=0.1 CLAUDE_VOICE_WAIT_PARENT=$$ \
+    "$TALK" wait >"$W/v2.out" 2>"$W/v2.err"; echo $? >"$W/v2.rc" ) &
+payload "" "$SUM" | cont | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
+until_ armed
+check "waiter of the summary: listens"                 'armed'
+say 'da, începe'
+until_ '[ -n "$(rc v2)" ]'
+check "  and delivers the spoken answer"               '[ "$(rc v2)" = 2 ] && grep -q "da, începe" "$W/v2.err"'
+voice_arm v3 "$SHORT"
+payload "" "$SHORT" | env CLAUDE_CODE_SESSION_ATTENDED=1 "$TALK" hook >/dev/null
+until_ armed
+check "waiter of a short reply: listens"               'armed'
+payload "voice off" | "$TALK" prompt >/dev/null
+payload "typed" | "$TALK" prompt
+until_ '[ -n "$(rc v3)" ]'
+wait
+
 echo
 [ $fail = 0 ] && echo "all passed" || echo "FAILURES"
 exit $fail

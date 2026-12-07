@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installs the Claude Code side of Claude Voice (safe to run again):
 #   ~/.claude/tts/talk        hooks: Stop (replies, and the voice-answer waiter), PostToolUse (progress),
-#                             UserPromptSubmit (/voice)
+#                             UserPromptSubmit (/voice), PreToolUse on AskUserQuestion (voice mode)
 #   ~/.claude/tts/voicectl    command line control of the app
 #   ~/.claude/commands/       /voice and /summarize-for-voice
 # and registers the hooks in ~/.claude/settings.json, keeping every other hook as it is.
@@ -58,6 +58,7 @@ jq --arg talk "$TTS/talk" --argjson wait "$WAIT_TIMEOUT" '
   | ensure("UserPromptSubmit"; $talk + " prompt"; null; {timeout: 10})
   | ensure("PostToolUse"; $talk + " progress"; "*"; {async: true})
   | ensure("Stop"; $talk + " wait"; null; {asyncRewake: true, timeout: $wait})
+  | ensure("PreToolUse"; $talk + " ask"; "AskUserQuestion"; {timeout: 5})
   # `ensure` keeps an existing entry as it is: bring the waiter up to date when it is already there.
   | (.hooks.Stop[]?.hooks[]? | select(.command == ($talk + " wait"))) |= (. + {asyncRewake: true, timeout: $wait})
 ' "$SETTINGS" > "$tmp"
@@ -66,7 +67,8 @@ mv "$tmp" "$SETTINGS"
 
 cat <<EOF
 Installed.
-  hooks      Stop (reply, voice-answer waiter), UserPromptSubmit, PostToolUse  ->  $TTS/talk
+  hooks      Stop (reply, voice-answer waiter), UserPromptSubmit, PostToolUse,
+             PreToolUse on AskUserQuestion (voice mode)  ->  $TTS/talk
   control    $TTS/voicectl  (try: $TTS/voicectl status)
   commands   /voice   /summarize-for-voice   (restart Claude Code sessions to pick up hooks and commands)
 Turn on "Also read progress updates" in the app's Settings to read the messages between tasks.

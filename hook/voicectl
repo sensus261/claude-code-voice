@@ -11,6 +11,8 @@
 #   voicectl reply [cancel]           listen for your spoken answer to this session now (or stop listening)
 #   voicectl talkback on|off          answer Claude by voice
 #   voicectl status                   what the app is doing now
+#   voicectl on|off                   voice mode for this session: a spoken summary after each finished
+#                                     reply, questions asked out loud (hook/talk does the work)
 #   add  --sid <session id>  to target a session (the hook and /voice do this for you)
 #
 # Exit codes: 0 ok (message on stdout), 3 not a voice command (nothing sent).
@@ -20,7 +22,7 @@ STATE="${CLAUDE_VOICE_STATE:-$HOME/.claude/tts/state}"
 CMDS="$STATE/commands"
 
 usage() {
-  echo "voice: pause | resume | stop | play [summary] | back N | fwd N | next | prev | restart | auto on/off | progress on/off | speed X | reply [cancel] | talkback on/off | status"
+  echo "voice: on | off | pause | resume | stop | play [summary] | back N | fwd N | next | prev | restart | auto on/off | progress on/off | speed X | reply [cancel] | talkback on/off | status"
 }
 
 now_us() {
@@ -47,7 +49,7 @@ arg="${words[1]:-}"
 
 # a sentence that merely starts with "voice pause ..." is not a command
 case "$action" in
-  pause|resume|stop|restart|next|prev|previous|status|continue) max=1 ;;
+  pause|resume|stop|restart|next|prev|previous|status|continue|on|off) max=1 ;;
   summary-prep|emit) max=99 ;;
   *) max=2 ;;
 esac
@@ -82,15 +84,29 @@ case "$action" in
   speed)
     [[ "$arg" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { usage; exit 3; }
     line="speed $arg" ;;
+  on|off)   # voice mode: a flag per session, read by hook/talk (Stop, AskUserQuestion, the waiter)
+    [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "voice mode works per session: type \"voice $action\" in Claude Code"; exit 0; }
+    mkdir -p "$STATE/voice-mode"
+    if [ "$action" = on ]; then
+      touch "$STATE/voice-mode/$sid"
+      echo "🔊 voice mode on for this session: you hear a spoken summary of each finished reply, and questions come in the reply instead of a dialog. \"voice off\" ends it."
+    else
+      rm -f "$STATE/voice-mode/$sid" "$STATE/voice-mode/$sid.stop"
+      echo "🔇 voice mode off for this session."
+    fi
+    exit 0 ;;
   status)
+    mode=""
+    [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] && [ -f "$STATE/voice-mode/$sid" ] && mode=" · voice mode on"
     if [ -f "$STATE/status.json" ]; then
-      jq -r '"voice: \(.state)" + (if .reply != "" and .reply != null then " · \(.reply)" else "" end)
+      jq -r --arg mode "$mode" '"voice: \(.state)" + (if .reply != "" and .reply != null then " · \(.reply)" else "" end)
         + " · line \(.line)/\(.lines) · auto " + (if .autoAll then "on" else "off" end)
         + " · progress " + (if .readProgress then "on" else "off" end) + " · speed \(.rate)"
-        + (if .talkBack then " · talk back on" + (if (.listening | length) > 0 then " (\(.listening | length) listening)" else "" end) else "" end)' \
+        + (if .talkBack then " · talk back on" + (if (.listening | length) > 0 then " (\(.listening | length) listening)" else "" end) else "" end)
+        + $mode' \
         "$STATE/status.json" 2>/dev/null || echo "voice: status unreadable"
     else
-      echo "voice: app has not reported yet (is Claude Voice running?)"
+      echo "voice: app has not reported yet (is Claude Voice running?)$mode"
     fi
     exit 0 ;;
   # internal: used by the /summarize-for-voice command and the Stop hook
