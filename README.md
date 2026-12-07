@@ -22,6 +22,7 @@ It lists every Claude Code session that has replied recently, shows each reply f
   - **Summary (from Claude Code)**: you run `/summarize-for-voice` in the session; the session writes the summary itself from its own memory and the app reads it.
 
   Summaries are written entirely in the language you choose (Romanian by default) and read by a voice for that language.
+- **Voice mode: work with a session while away from the screen.** `voice on` in a session (or `voice on` at the end of any slash command, like `/review 42 voice on`): every reply stays on screen as usual, and after each long one the session writes its own spoken summary, which the app plays at once; short replies are read as they are. Questions come at the end of the reply instead of in a dialog, so you hear them and can answer by voice. See [Voice mode](#voice-mode).
 - **Answer Claude by voice.** Away from the keyboard, wearing a headset on the Mac: when a session has finished and waits for you, the app reads its reply (or a summary), plays a chime and listens. Say your answer, hear it read back, say "send": it goes into the same Claude Code session, which carries on. Silence or "cancel" sends nothing. See [Talk back](#talk-back).
 - **Auto-read calls Claude only if you ask it to.** It plays text the hooks already saved. Every Claude call is explicit: a click and its confirmation; you saying "summarized" out loud when no summary exists yet, if you switch on "“Summarized” may create a summary" in Settings; or, off by default, "Summarize long replies automatically", which makes one small Haiku call per long reply of an auto-read session.
 - **Each reply in its own language.** A reply written in another language than the main voice (for example Romanian) is read by that language's voice.
@@ -107,11 +108,31 @@ Typed in any Claude Code session (also from the phone, when you drive a session 
 | `/voice talkback on`, `off` | Answer Claude by voice |
 | `/voice speed 1.2` | Speaking speed (0.6 to 1.4) |
 | `/voice status` | What the app is doing |
+| `/voice on`, `off` | [Voice mode](#voice-mode) for this session (also `voice on` alone, or at the end of any slash command) |
 | `/summarize-for-voice [language]` | The session writes a spoken summary of its last reply; the app plays it |
 
 How a command is handled: the `UserPromptSubmit` hook recognizes `/voice …` (and plain `voice pause`), writes a command file the app picks up within a moment, and blocks the prompt, so **the model is never called and no tokens are used**. If the hook is not installed, the `/voice` command file still works, at the cost of one small model turn. The same commands work from a terminal: `~/.claude/tts/voicectl back 3`.
 
 `/summarize-for-voice` is one turn in your live session, working from the session's own memory of its last reply, so it reads from the prompt cache instead of processing the conversation again. It does not re-read files or re-analyze. Do not add `model:` to its command file: switching models loses the cache.
+
+### Voice mode
+
+For working with a session while you are away from the screen (in the next room, with headphones on). Switch it on per session:
+
+- `voice on` (or `/voice on`) on its own: switched by the hook, the model is not called;
+- or as the last two words of any other slash command: `/review 42 voice on`. The command runs as usual; the hook tells the model that those two words are the switch, not one of the command's arguments.
+
+`voice off` (alone or after a command) switches it off. `/voice status` says whether it is on. It lasts for the session: `/clear` starts a new session, without it.
+
+While it is on:
+
+1. **Every reply stays as it is** on screen, for when you are back.
+2. **After a reply of 70 words or more, the session writes its spoken summary.** The Stop hook (`talk hook`) saves the reply, then blocks the stop once with the rules of `/summarize-for-voice` (read from `~/.claude/commands/summarize-for-voice.md`, in the app's summary language). The session answers with the summary, exactly like after a typed `/summarize-for-voice`, and the app plays it at once, even with auto-read off.
+3. **A shorter reply is read as it is.** With talk back on, or auto-read on for every session, the app reads it anyway; otherwise the hook hands it over like a summary.
+4. **Questions are spoken, not dialogs.** A `PreToolUse` hook on `AskUserQuestion` (`talk ask`) turns the dialog down and has the question asked at the end of the reply instead (numbered options, the recommended one marked), so the summary ends with it. With talk back on, answer by voice ("option two"); otherwise type it. Approvals are still approvals: the session waits for your answer.
+5. **Talk back listens after the summary**, not after the full reply: the waiter of a reply that is getting a summary stands down (see `voice-mode/<session>.stop` below), and a waiter left from an earlier turn is dropped before the reply is saved, so the app never starts reading the full reply first.
+
+Each summary is one short turn in the session, from its prompt cache (see [Summaries and usage](#summaries-and-usage)). Leave "auto-read every session" off while you use voice mode: with it on, the app starts reading the full reply until the summary arrives and takes over.
 
 ## Voice commands
 
@@ -202,7 +223,7 @@ To remove them: `uv tool uninstall piper-tts edge-tts` and delete `~/.claude/tts
 Only summaries use Claude, and only on request: a click and its confirmation, a spoken "summarized" with its Settings switch on, or the "Summarize long replies automatically" switch (off by default), which makes one Haiku call per reply of 70 words or more, for auto-read sessions only. Auto-read without that switch, progress reading, talk back and every `/voice` command never use Claude.
 
 - **Low cost** (in the app, after you confirm) sees only the reply. It takes about 5 to 10 seconds and very little of your plan's usage.
-- **From Claude Code** (`/summarize-for-voice`) is one short turn in the session. While its prompt cache is warm (about an hour after the session's last activity on a subscription) it costs roughly as much as any short message there; if the cache expired, the conversation is processed again like for any message. The summary uses the session's own model. Models with thinking enabled may think briefly before answering.
+- **From Claude Code** (`/summarize-for-voice`, and in [voice mode](#voice-mode) after every reply of 70 words or more) is one short turn in the session. While its prompt cache is warm (about an hour after the session's last activity on a subscription) it costs roughly as much as any short message there; if the cache expired, the conversation is processed again like for any message. The summary uses the session's own model. Models with thinking enabled may think briefly before answering.
 
 Each summary is about a fifth of the reply, between 25 and 100 words, and is cached per reply. A new reply makes a new summary. Replies under 70 words are only offered in full.
 
@@ -225,6 +246,8 @@ Everything lives under `~/.claude/tts/state/`:
 | `commands/<time>.cmd` | commands from Claude Code, read and deleted by the app (older than 15 s are ignored) |
 | `inbox/summary-<session>.txt` | a summary written by a session, waiting for the app |
 | `pending-summary/<session>` | marks that the session's next reply is a summary |
+| `voice-mode/<session>` | voice mode is on for the session (`voicectl on`/`off`) |
+| `voice-mode/<session>.stop` | the Stop hook's decision for the last reply, `ask` (a summary turn follows) or `final`, for that Stop's `talk wait` |
 | `status.json` | what the app is doing, for `voicectl status` |
 
 Setting `CLAUDE_VOICE_STATE` moves this whole folder (the hooks and the app both honor it; the tests use it). The hook deletes files older than seven days. App settings, including hidden sessions, are stored in the `local.claude-voice` defaults domain.
@@ -247,7 +270,7 @@ Sources/
   ReplyFlow.swift    talk back as pure rules: listen, capture, read back, send / cancel / redo
   ReplyCoordinator.swift  connects those rules to the microphone, the voice and the reply-in files
   Views.swift        SwiftUI: reader, session list, settings, menu
-hook/talk            the Claude Code hooks: Stop, PostToolUse (progress), UserPromptSubmit (/voice), wait (talk back)
+hook/talk            the Claude Code hooks: Stop, PostToolUse (progress), UserPromptSubmit (/voice), wait (talk back), ask (voice mode)
 hook/voicectl        command line control of the app
 hook/commands/       the /voice and /summarize-for-voice command files
 scripts/install-integration.sh   installs the hooks, voicectl and commands
@@ -312,6 +335,7 @@ mkdir -p <output-folder> && build/render <output-folder>
 - The build is signed ad hoc and its signature changes on every `./build.sh`, so macOS may ask again for microphone and speech access after a rebuild.
 - `/voice` is intercepted by the hook only because `~/.claude/commands/voice.md` exists: an unknown slash command never reaches hooks. Plain `voice pause` (no slash) is intercepted without the file. Tested with `claude -p` on the Mac; driving a session from the phone through Remote Control has not been tested here.
 - Progress detection reads Claude Code's transcript (a text block before a tool call). The transcript format is internal and could change; the logic is one `jq` filter in `hook/talk`.
+- Voice mode asks for a summary only once per turn: when a reply's stop already follows a hook's block (another Stop hook made the session go on), it is read as it is, so two hooks cannot block each other back and forth. The `AskUserQuestion` hook needs a session started after it was installed; the rest works in running sessions at once, because the hooks it uses were already registered.
 - `/summarize-for-voice` is recognized by a short-lived marker set when the command starts. If you interrupt it, the marker is cleared by your next prompt (and expires after three minutes anyway).
 - Summaries are condensed by a model: they can leave out details. The Full tab is always one click away.
 - With Piper and Microsoft voices the highlighted word is an estimate, so it can run slightly ahead of or behind the voice.

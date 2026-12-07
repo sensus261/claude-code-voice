@@ -6,16 +6,25 @@
 #                    ~/.claude/tts/state/replies/<session>.md    last reply, raw markdown
 #                    ~/.claude/tts/state/replies/<session>.txt   last reply, cleaned for speech
 #                  A reply that answers /summarize-for-voice is handed to the app as a summary instead.
+#                  In voice mode it also asks the session for that summary after each long reply.
 #   talk progress  PostToolUse hook (async). With "Read progress" on in the app, saves the short
 #                  messages Claude writes between tool calls to
 #                    ~/.claude/tts/state/progress/<session>/<time>-<n>.txt
 #   talk prompt    UserPromptSubmit hook. Turns "/voice pause", "/voice back 3" ... into app commands
-#                  without calling the model at all.
+#                  without calling the model at all, and "voice on|off" after any slash command into
+#                  the voice mode switch.
 #   talk wait      Stop hook, registered with asyncRewake. With "Answer by voice" on in the app, it waits
 #                  in the background for the answer the app saves in
 #                    ~/.claude/tts/state/reply-in/<session>.txt
 #                  and hands it to Claude by exiting 2 (Claude Code wakes the idle session and shows it
 #                  the text on stderr). Does nothing otherwise.
+#   talk ask       PreToolUse hook on AskUserQuestion. In voice mode it turns the question dialog down,
+#                  so Claude asks in the reply, where the spoken summary carries the question.
+#
+# Voice mode ("voice on", per session, state in ~/.claude/tts/state/voice-mode/<session>): for someone
+# away from the screen. Every reply stays as it is on screen; after each long reply the session writes
+# its own spoken summary (the /summarize-for-voice rules) and the app plays it; a short reply is read as
+# it is. Questions come in the reply, never in a dialog, so they are heard and can be answered by voice.
 # Playback lives in the app. See README.
 
 STATE="${CLAUDE_VOICE_STATE:-$HOME/.claude/tts/state}"
@@ -26,7 +35,7 @@ VOICECTL="$HERE/voicectl"
 mkdir -p "$REPLIES" "$STATE/heard"
 
 mode="${1:-}"
-case "$mode" in hook|progress|prompt|wait) ;; *) echo "Playback moved to the Claude Voice app (~/Applications)."; exit 0 ;; esac
+case "$mode" in hook|progress|prompt|wait|ask) ;; *) echo "Playback moved to the Claude Voice app (~/Applications)."; exit 0 ;; esac
 [ -n "${CLAUDE_VOICE_SUMMARY:-}" ] && exit 0   # the app's own summary calls
 
 # Markdown -> speakable text: drop code blocks, URLs, table pipes, symbols.
@@ -67,6 +76,54 @@ write_meta() {   # write_meta <sid> <cwd> <transcript>
 
 now_ms() { perl -MTime::HiRes=time -e 'printf "%.0f", time*1000' 2>/dev/null || echo "$(date +%s)000"; }
 
+# Talk back can listen to this session: "Answer by voice" is on in the app (it touches the flag every few
+# seconds) and someone is at this session's keyboard (`claude -p` runs are never waited on). Then
+# `talk wait` arms a waiter after the reply, and the app reads the reply before it listens.
+talkback_live() {
+  [ "${CLAUDE_CODE_SESSION_ATTENDED:-}" = 1 ] || return 1
+  local flag="$STATE/talkback-enabled"
+  [ -f "$flag" ] && [ $(( $(date +%s) - $(stat -f %m "$flag" 2>/dev/null || echo 0) )) -le 20 ]
+}
+
+# Hand text to the app as this session's summary of its current reply: it stores it and plays it now,
+# even with auto-read off, then offers talk back.
+hand_over() {   # hand_over <sid> <text>
+  mkdir -p "$STATE/inbox"
+  printf '%s\n' "$2" | clean > "$STATE/inbox/.summary-$1.tmp" \
+    && mv "$STATE/inbox/.summary-$1.tmp" "$STATE/inbox/summary-$1.txt"
+  "$VOICECTL" emit summary "$1" >/dev/null
+}
+
+# ───────────────────────────── voice mode ─────────────────────────────
+VOICE="$STATE/voice-mode"                       # <sid>: the flag (voicectl on|off), <sid>.stop: see below
+VOICE_MIN_WORDS="${CLAUDE_VOICE_MIN_WORDS:-70}"  # a shorter reply is read as it is (the app's own limit)
+
+voice_on() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]+$ ]] && [ -f "$VOICE/$1" ]; }
+
+# `talk hook` and `talk wait` run side by side on the same Stop. The reply hook writes its decision
+# ("ask": a summary turn follows, "final": this reply ends the turn) to <sid>.stop under this key, which
+# both work out from the same Stop input, so the waiter knows whether to listen now or after the summary.
+stop_key() {
+  jq -r '"\(.stop_hook_active // false) \(.last_assistant_message // "")"' <<<"$1" 2>/dev/null | cksum | tr -d ' \t'
+}
+
+# What the Stop hook tells the session when it blocks the stop: write the spoken summary of the reply it
+# just finished. The rules are the ones of /summarize-for-voice, read from its command file.
+summary_request() {   # summary_request <sid>; also marks the session (pending-summary), like the command
+  local lang rules cmd="$HOME/.claude/commands/summarize-for-voice.md"
+  lang=$("$VOICECTL" summary-prep --sid "$1")   # "Language to write in: X." or nothing
+  rules=$(sed -n '/^Rules:/,$p' "$cmd" 2>/dev/null)
+  [ -n "$rules" ] || rules='Rules:
+- Write entirely in that language, the way a native speaker says it aloud: no English terms, file names, paths or code identifiers (say what they are). Keep exact numbers.
+- At most one fifth of that reply, at least 25 and at most 100 words. Keep the outcome, anything that failed or is at risk, and anything I must do or decide.
+- Plain spoken sentences only: no markdown, lists, emoji, symbols, code or URLs.
+- Start with the outcome, in the first person. Never soften a failure or add anything new. If it asked me something or needs my decision, end with it.
+- Output ONLY the spoken text: no preamble, no closing remark.'
+  printf '%s\n\n%s\n' "Voice mode is on (\"voice off\" ends it): the user is away from the screen and hears a spoken summary of each finished reply. Your reply above stays on screen as it is. Now write its spoken version for text-to-speech, working only from what you already know: use no tool and re-read nothing. ${lang:-Write in the language of that reply.}" "$rules"
+}
+
+ASK_RULE='Voice mode is on for this session: the user is away from the screen and only hears a spoken summary of each finished reply, so a question dialog would wait unseen. Do not use AskUserQuestion while voice mode is on. Ask the same question(s) at the end of your reply instead, in plain text: number the options, mark the one you recommend, one short line each; then end your turn and wait. The user answers by voice or by typing ("option 2"). Every rule that requires asking still applies: their answer is the approval, and nothing that needs it happens before it.'
+
 # ───────────────────────────── wait: Stop, asyncRewake ─────────────────────────────
 # Armed after every reply of an interactive session while the app's "Answer by voice" is on. Ends by
 #   exit 2  an answer arrived (stderr is what Claude gets; Claude Code wakes the idle session with it)
@@ -77,13 +134,23 @@ now_ms() { perl -MTime::HiRes=time -e 'printf "%.0f", time*1000' 2>/dev/null || 
 if [ "$mode" = wait ]; then
   # `claude -p` runs this hook synchronously and treats exit 2 as "keep going": it would loop. Only wait
   # in a session that has someone at the keyboard.
-  [ "${CLAUDE_CODE_SESSION_ATTENDED:-}" = 1 ] || exit 0
-  flag="$STATE/talkback-enabled"          # the app touches it every few seconds while the setting is on
-  [ -f "$flag" ] || exit 0
-  [ $(( $(date +%s) - $(stat -f %m "$flag" 2>/dev/null || echo 0) )) -le 20 ] || exit 0
+  talkback_live || exit 0
   input=$(cat)
   sid=$(jq -r '.session_id // empty' <<<"$input" 2>/dev/null)   # stop_hook_active is irrelevant here
   [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || exit 0
+
+  # Voice mode: when the reply hook beside us asks the session for its spoken summary, the summary's own
+  # Stop arms the waiter; listening now would have the app read the full reply first. Without a decision
+  # in time (the reply hook failed), listen anyway.
+  if voice_on "$sid"; then
+    key=$(stop_key "$input")
+    for _ in $(seq 1 50); do
+      d=$(cat "$VOICE/$sid.stop" 2>/dev/null)
+      [ "$d" = "$key ask" ] && exit 0
+      [ "$d" = "$key final" ] && break
+      sleep 0.1
+    done
+  fi
 
   WAITING="$STATE/waiting"; REPLYIN="$STATE/reply-in"
   mkdir -p "$WAITING" "$REPLYIN"; chmod 700 "$WAITING" "$REPLYIN" 2>/dev/null
@@ -157,6 +224,33 @@ if [ "$mode" = prompt ]; then
     # The `/voice …` prompts left above, so they never get here. The next Stop arms a new waiter.
     rm -f "$STATE/waiting/$sid.json" "$STATE/reply-in/$sid.txt"
   fi
+  # "voice on" / "voice off" as the last words of any other slash command ("/review 42 voice
+  # on"): switch voice mode, and let the command run without those words. ("voice on" alone and "/voice
+  # on" were handled above, by voicectl.)
+  shopt -s nocasematch
+  if [ -n "$sid" ] \
+     && [[ "$prompt" =~ ^[[:space:]]*/[^[:space:]]+([[:space:]].*)?[[:space:]]voice[[:space:]]+(on|off)[[:space:]]*$ ]]; then
+    switch=$(tr '[:upper:]' '[:lower:]' <<<"${BASH_REMATCH[2]}")
+    "$VOICECTL" "$switch" --sid "$sid" >/dev/null
+    if [ "$switch" = on ]; then
+      note="A hook switched voice mode ON for this session. The words \"voice on\" at the end of this command are that switch, not one of the command's arguments: run the command as if they were not there. While voice mode is on, the user is away from the screen: after each long reply a Stop hook asks you for its spoken summary, which is read aloud to them, and questions go at the end of your reply as plain text, never through AskUserQuestion."
+    else
+      note="A hook switched voice mode OFF for this session. The words \"voice off\" at the end of this command are that switch, not one of the command's arguments: run the command as if they were not there."
+    fi
+    jq -n --arg c "$note" '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $c}}'
+  fi
+  exit 0
+fi
+
+# ───────────────────────────── ask: PreToolUse on AskUserQuestion ─────────────────────────────
+# In voice mode a question dialog would wait unseen and unheard: turn it down, and have it asked in the
+# reply instead, where the spoken summary ends with it.
+if [ "$mode" = ask ]; then
+  input=$(cat)
+  sid=$(jq -r '.session_id // empty' <<<"$input" 2>/dev/null)
+  voice_on "$sid" || exit 0
+  jq -n --arg r "$ASK_RULE" \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
   exit 0
 fi
 
@@ -253,21 +347,42 @@ if [ -z "$msg" ] && [ -f "$transcript" ]; then
   msg=$(tail -n 400 "$transcript" | jq -Rrs "$JQ_LAST")
 fi
 rm -f "$PROG/$sid.mark"        # the turn is over: the next one starts its progress afresh
-[ -n "$msg" ] || exit 0
 
-# This reply answers /summarize-for-voice (its command marked the session): hand it to the app as
-# the summary of the previous reply, and leave the saved reply alone.
+voice=""; voice_on "$sid" && voice=1
+decide() {   # decide ask|final: this Stop's decision, for `talk wait` (see stop_key)
+  [ -n "$voice" ] || return 0
+  mkdir -p "$VOICE"
+  printf '%s %s\n' "$(stop_key "$input")" "$1" > "$VOICE/.$sid.stop.tmp" && mv "$VOICE/.$sid.stop.tmp" "$VOICE/$sid.stop"
+}
+[ -n "$msg" ] || { decide final; exit 0; }
+
+# This reply answers /summarize-for-voice (its command marked the session, or voice mode asked for it
+# below): hand it to the app as the summary of the previous reply, and leave the saved reply alone.
 pending="$STATE/pending-summary/$sid"
+had_pending=""
 if [ -f "$pending" ]; then
+  had_pending=1
   age=$(( $(date +%s) - $(stat -f %m "$pending" 2>/dev/null || echo 0) ))
   rm -f "$pending"
   if [ "$age" -lt 180 ] && [ -f "$REPLIES/$sid.txt" ]; then
-    mkdir -p "$STATE/inbox"
-    printf '%s\n' "$msg" | clean > "$STATE/inbox/.summary-$sid.tmp" \
-      && mv "$STATE/inbox/.summary-$sid.tmp" "$STATE/inbox/summary-$sid.txt"
-    "$VOICECTL" emit summary "$sid" >/dev/null
+    hand_over "$sid" "$msg"
+    decide final               # the summary ends the turn: talk back may listen once it is read
     exit 0
   fi
+fi
+
+# Voice mode, a long reply that ends the turn: the session is asked for its spoken summary (below).
+# Nobody may read the full reply meanwhile: the app reads the reply of a session that has a waiter, so
+# drop a waiter left from an earlier turn (one woken by a background task never saw a prompt) before
+# the reply is saved, and tell this Stop's own waiter not to arm. Only once per turn: not when this Stop
+# already follows a hook's block (ours, or another hook's, which could then block back and forth).
+ask=""
+if [ -n "$voice" ] && [ -z "$had_pending" ] \
+   && [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" != true ] \
+   && [ "$(wc -w <<<"$msg" | tr -d ' ')" -ge "$VOICE_MIN_WORDS" ]; then
+  ask=1
+  rm -f "$STATE/waiting/$sid.json"
+  decide ask
 fi
 
 # metadata first, then the reply
@@ -275,7 +390,19 @@ write_meta "$sid" "$cwd" "$transcript"
 printf '%s\n' "$msg" > "$REPLIES/.$sid.md.tmp" && mv "$REPLIES/.$sid.md.tmp" "$REPLIES/$sid.md"   # raw, for summaries
 printf '%s\n' "$msg" | clean > "$REPLIES/.$sid.txt.tmp" && mv "$REPLIES/.$sid.txt.tmp" "$REPLIES/$sid.txt"
 
+[ -n "$voice" ] && touch "$VOICE/$sid"   # an active session keeps its flag (week-old ones go below)
+if [ -n "$ask" ]; then
+  jq -n --arg r "$(summary_request "$sid")" '{decision: "block", reason: $r}'
+elif [ -n "$voice" ]; then
+  decide final
+  # A short reply is read as it is. Talk back has the app read it before listening, and auto-read for
+  # every session reads it anyway; otherwise nothing would, so hand it over as the summary.
+  if ! talkback_live && [ "$(jq -r '.autoAll // false' "$STATE/status.json" 2>/dev/null)" != true ]; then
+    hand_over "$sid" "$msg"
+  fi
+fi
+
 find "$REPLIES" "$STATE/heard" "$STATE/summaries" "$STATE/progress" "$STATE/inbox" "$STATE/commands" \
-  "$STATE/waiting" "$STATE/reply-in" \
+  "$STATE/waiting" "$STATE/reply-in" "$VOICE" \
   -type f -mtime +7 -delete 2>/dev/null
 exit 0
